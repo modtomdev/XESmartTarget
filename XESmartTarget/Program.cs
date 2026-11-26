@@ -177,6 +177,11 @@ namespace XESmartTarget
                 catch (Exception ex)
                 {
                     logger.Error($"Couldn't retrieve Credentials: {ex.Message}");
+                    if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("XESMARTTARGET_CREDENTIAL_BUNDLE_PATH"))
+                        || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("XESMARTTARGET_CREDENTIAL_BUNDLE_KEY_FILE")))
+                    {
+                        throw new InvalidOperationException("The configured encrypted credential bundle could not be read.", ex);
+                    }
                 }
 
                 
@@ -201,7 +206,15 @@ namespace XESmartTarget
                         var response = client.GetAsync(outUri).GetAwaiter().GetResult();
                         if (response.IsSuccessStatusCode)
                         {
-                            using (var fs = new FileStream(options.ConfigurationFile, FileMode.CreateNew))
+                            var fileOptions = new FileStreamOptions
+                            {
+                                Mode = FileMode.CreateNew,
+                                Access = FileAccess.Write
+                            };
+                            if (OperatingSystem.IsLinux())
+                                fileOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+                            using (var fs = new FileStream(options.ConfigurationFile, fileOptions))
                             {
                                 response.Content.CopyToAsync(fs).GetAwaiter().GetResult();
                             }

@@ -1,4 +1,5 @@
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -22,6 +23,13 @@ namespace XESmartTarget.Tests.Utils
 
         private static readonly string CredEncPath = Path.Combine(CredDir, "cred.enc");
         private static readonly string CredJsonPath = Path.Combine(CredDir, "cred.json");
+        private readonly string _configuredBundlePath = Path.Combine(Path.GetTempPath(), $"xesmarttarget-bundle-{Guid.NewGuid():N}.enc");
+        private readonly string _configuredKeyPath = Path.Combine(Path.GetTempPath(), $"xesmarttarget-bundle-{Guid.NewGuid():N}.key");
+        private const string BundlePathVariable = "XESMARTTARGET_CREDENTIAL_BUNDLE_PATH";
+        private const string BundleKeyFileVariable = "XESMARTTARGET_CREDENTIAL_BUNDLE_KEY_FILE";
+        private static readonly byte[] CredentialBundleHeader = { 0x43, 0x52, 0x45, 0x44, 0x01 };
+        private readonly string? _originalBundlePath = Environment.GetEnvironmentVariable(BundlePathVariable);
+        private readonly string? _originalBundleKeyFilePath = Environment.GetEnvironmentVariable(BundleKeyFileVariable);
 
         public LinuxCredentialHelperTests()
         {
@@ -35,6 +43,10 @@ namespace XESmartTarget.Tests.Utils
         {
             DeleteIfExists(CredEncPath);
             DeleteIfExists(CredJsonPath);
+            DeleteIfExists(_configuredBundlePath);
+            DeleteIfExists(_configuredKeyPath);
+            Environment.SetEnvironmentVariable(BundlePathVariable, _originalBundlePath);
+            Environment.SetEnvironmentVariable(BundleKeyFileVariable, _originalBundleKeyFilePath);
         }
 
         // -----------------------------------------------------------------------
@@ -68,6 +80,31 @@ namespace XESmartTarget.Tests.Utils
             using var fs = new FileStream(CredEncPath, FileMode.Create, FileAccess.Write);
             fs.Write(aes.IV, 0, aes.IV.Length);
             fs.Write(ciphertext, 0, ciphertext.Length);
+        }
+
+        private void WriteConfiguredEncryptedBundle(object credentials, byte[] key)
+        {
+            string json = JsonSerializer.Serialize(credentials);
+            byte[] plaintext = Encoding.UTF8.GetBytes(json);
+            byte[] nonce = RandomNumberGenerator.GetBytes(AesGcm.NonceByteSizes.MaxSize);
+            byte[] tag = new byte[AesGcm.TagByteSizes.MaxSize];
+            byte[] ciphertext = new byte[plaintext.Length];
+            using (var aes = new AesGcm(key, tag.Length))
+                aes.Encrypt(nonce, plaintext, ciphertext, tag, CredentialBundleHeader);
+
+            byte[] file = CredentialBundleHeader
+                .Concat(nonce)
+                .Concat(tag)
+                .Concat(ciphertext)
+                .ToArray();
+            File.WriteAllBytes(_configuredBundlePath, file);
+            File.WriteAllBytes(_configuredKeyPath, key);
+        }
+
+        private void UseConfiguredBundle()
+        {
+            Environment.SetEnvironmentVariable(BundlePathVariable, _configuredBundlePath);
+            Environment.SetEnvironmentVariable(BundleKeyFileVariable, _configuredKeyPath);
         }
 
         private static void DeleteIfExists(string path)
@@ -192,6 +229,78 @@ namespace XESmartTarget.Tests.Utils
             Assert.Equal("", username);
             Assert.Equal("", password);
             Assert.Equal("Basic", authScheme);
+        }
+
+        [Fact]
+        public void ReadCredential_ConfiguredEncryptedBundle_ReturnsCredential()
+        {
+            byte[] key = RandomNumberGenerator.GetBytes(32);
+            try
+            {
+                WriteConfiguredEncryptedBundle(new[]
+                {
+                    new { Target = "https://example.com/api", UserName = "alice", Password = "qmk_private", AuthScheme = "ApiKey" }
+                }, key);
+                UseConfiguredBundle();
+
+                var (username, password, authScheme) = LinuxCredentialHelper.ReadCredential("https://example.com/api");
+
+                Assert.Equal("alice", username);
+                Assert.Equal("qmk_private", password);
+                Assert.Equal("ApiKey", authScheme);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(key);
+            }
+        }
+
+        [Fact]
+        public void ReadCredential_ConfiguredBundleWithWrongKey_Throws()
+        {
+            byte[] key = RandomNumberGenerator.GetBytes(32);
+            byte[] wrongKey = RandomNumberGenerator.GetBytes(32);
+            try
+            {
+                WriteConfiguredEncryptedBundle(new[]
+                {
+                    new { Target = "https://example.com/api", UserName = "alice", Password = "secret", AuthScheme = "ApiKey" }
+                }, key);
+                File.WriteAllBytes(_configuredKeyPath, wrongKey);
+                UseConfiguredBundle();
+
+                Assert.ThrowsAny<CryptographicException>(() =>
+                    LinuxCredentialHelper.ReadCredential("https://example.com/api"));
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(key);
+                CryptographicOperations.ZeroMemory(wrongKey);
+            }
+        }
+
+        [Fact]
+        public void ReadCredential_ConfiguredBundleWithTamperedPayload_Throws()
+        {
+            byte[] key = RandomNumberGenerator.GetBytes(32);
+            try
+            {
+                WriteConfiguredEncryptedBundle(new[]
+                {
+                    new { Target = "https://example.com/api", UserName = "alice", Password = "secret", AuthScheme = "ApiKey" }
+                }, key);
+                byte[] file = File.ReadAllBytes(_configuredBundlePath);
+                file[^1] ^= 0x80;
+                File.WriteAllBytes(_configuredBundlePath, file);
+                UseConfiguredBundle();
+
+                Assert.ThrowsAny<CryptographicException>(() =>
+                    LinuxCredentialHelper.ReadCredential("https://example.com/api"));
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(key);
+            }
         }
     }
 }

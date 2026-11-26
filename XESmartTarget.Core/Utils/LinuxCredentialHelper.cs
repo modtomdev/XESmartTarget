@@ -11,14 +11,29 @@ namespace XESmartTarget.Core.Utils
         private static readonly string CredentialsFilePath = Path.Combine(CredentialsDirectory, "cred.json");
         private static readonly string EncryptedCredentialsFilePath = Path.Combine(CredentialsDirectory, "cred.enc");
         private const string MachineIdPath = "/etc/machine-id";
+        
+        // Optional encrypted Linux credential bundle
+        private const string BundlePathVariable = "XESMARTTARGET_CREDENTIAL_BUNDLE_PATH";
+        private const string BundleKeyFileVariable = "XESMARTTARGET_CREDENTIAL_BUNDLE_KEY_FILE";
+        private static readonly byte[] CredentialBundleHeader = { 0x43, 0x52, 0x45, 0x44, 0x01 };
 
         private static readonly object _locker = new object();
-        private static Logger _logger = LogManager.GetCurrentClassLogger();        
+        private static readonly Logger _logger = LogManager.GetCurrentClassLogger();
 
         private static List<CredentialItem> LoadCredentialItems()
         {
             lock (_locker)
             {
+                string? bundlePath = Environment.GetEnvironmentVariable(BundlePathVariable);
+                string? keyFilePath = Environment.GetEnvironmentVariable(BundleKeyFileVariable);
+                if (!string.IsNullOrWhiteSpace(bundlePath) || !string.IsNullOrWhiteSpace(keyFilePath))
+                {
+                    if (string.IsNullOrWhiteSpace(bundlePath) || string.IsNullOrWhiteSpace(keyFilePath))
+                        throw new InvalidOperationException($"{BundlePathVariable} and {BundleKeyFileVariable} must both be configured.");
+
+                    return LoadConfiguredCredentialItems(bundlePath, keyFilePath);
+                }
+
                 try
                 {
                     if (File.Exists(EncryptedCredentialsFilePath))
@@ -43,6 +58,43 @@ namespace XESmartTarget.Core.Utils
                     _logger.Error("Error reading credentials: " + ex.Message);
                     return new List<CredentialItem>();
                 }
+            }
+        }
+
+        private static List<CredentialItem> LoadConfiguredCredentialItems(string bundlePath, string keyFilePath)
+        {
+            byte[] key = File.ReadAllBytes(keyFilePath);
+            byte[]? plaintext = null;
+            try
+            {
+                if (key.Length != 32)
+                    throw new InvalidDataException("The configured credential-bundle key must contain exactly 32 bytes.");
+
+                byte[] data = File.ReadAllBytes(bundlePath);
+                int nonceSize = AesGcm.NonceByteSizes.MaxSize;
+                int tagSize = AesGcm.TagByteSizes.MaxSize;
+                int minimumSize = CredentialBundleHeader.Length + nonceSize + tagSize;
+                if (data.Length < minimumSize
+                    || !data.AsSpan(0, CredentialBundleHeader.Length).SequenceEqual(CredentialBundleHeader))
+                {
+                    throw new InvalidDataException("The configured encrypted credential bundle has an unsupported or invalid format.");
+                }
+
+                ReadOnlySpan<byte> nonce = data.AsSpan(CredentialBundleHeader.Length, nonceSize);
+                ReadOnlySpan<byte> tag = data.AsSpan(CredentialBundleHeader.Length + nonceSize, tagSize);
+                ReadOnlySpan<byte> ciphertext = data.AsSpan(minimumSize);
+                plaintext = new byte[ciphertext.Length];
+
+                using var aes = new AesGcm(key, tagSize);
+                aes.Decrypt(nonce, ciphertext, tag, plaintext, CredentialBundleHeader);
+                return JsonSerializer.Deserialize<List<CredentialItem>>(Encoding.UTF8.GetString(plaintext))
+                    ?? new List<CredentialItem>();
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(key);
+                if (plaintext != null)
+                    CryptographicOperations.ZeroMemory(plaintext);
             }
         }
 
